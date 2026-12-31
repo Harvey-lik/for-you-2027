@@ -592,12 +592,20 @@ let stars = [], meteors = [], petals = [], fireflies = [];
 let heartPts = [], orbits = [], heartOn = false, heartAlpha = 0, heartScale = 0;
 
 function resize() {
-  V.dpr = Math.min(1.5, window.devicePixelRatio || 1);
-  V.w = window.innerWidth;
-  V.h = window.innerHeight;
+  // 手机地址栏会伸缩，window.innerHeight 与画布实际 CSS 盒子高度经常不一致，
+  // 直接用它会画出被拉伸的图层。这里以 #app 的真实盒子为准。
+  const box = document.getElementById('app').getBoundingClientRect();
+  const w = Math.round(box.width) || window.innerWidth;
+  const h = Math.round(box.height) || window.innerHeight;
+  const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+  const bw = Math.floor(w * dpr), bh = Math.floor(h * dpr);
+  if (bw === bg.width && bh === bg.height && w === V.w && h === V.h) return;
+  V.dpr = dpr;
+  V.w = w;
+  V.h = h;
   [bg, fx].forEach(c => {
-    c.width = Math.floor(V.w * V.dpr);
-    c.height = Math.floor(V.h * V.dpr);
+    c.width = bw;
+    c.height = bh;
   });
   bctx.setTransform(V.dpr, 0, 0, V.dpr, 0, 0);
   fctx.setTransform(V.dpr, 0, 0, V.dpr, 0, 0);
@@ -612,6 +620,12 @@ function resize() {
   layoutField();
 }
 window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 120));
+window.addEventListener('pageshow', () => setTimeout(resize, 80));
+if (window.visualViewport) window.visualViewport.addEventListener('resize', () => setTimeout(resize, 80));
+// 首次加载后地址栏收起/展开会改变可视高度，补测两次
+setTimeout(resize, 200);
+setTimeout(resize, 700);
 
 /* ---------------- 星云背景（离屏，只画一次） ---------------- */
 const NEB_PAD = 100;   // 四周留白，供整体缓慢旋转 / 漂移使用
@@ -936,10 +950,13 @@ const HEART_SCALE = 1.16;   // 隐函数坐标系 -> 归一化单位
    场景切换
    ========================================================= */
 function setStage(next) {
-  const cur = $('#' + sceneId(state.stage));
   const nxt = $('#' + sceneId(next));
-  if (cur) cur.classList.remove('on');
-  if (nxt) nxt.classList.add('on');
+  // 强制只留一个场景可见：避免中途 resize / 重复调用导致旧场景没关，
+  // 两个场景叠在一起（之前手机上看到的大片残影就是这么来的）
+  ['sceneClock', 'sceneEnv', 'sceneDraw', 'sceneStars'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle('on', id === sceneId(next));
+  });
   state.stage = next;
   $('#closeBtn').classList.add('on');
   $('#toolbar').classList.toggle('on', next === 'stars');
@@ -2216,51 +2233,150 @@ function withTimeout(p, ms, msg) {
 }
 
 let gestureLoading = false;
-async function enableGesture() {
-  if (handsActive) { toast('手势已开启'); return; }
-  if (gestureLoading) { toast('手势正在启动，请稍候…'); return; }
-  gestureLoading = true;
-  toast('正在加载手势识别…');
-  setHint('正在开启摄像头…');
-  try {
-    const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe';
-    if (!window.Hands) await loadScript(CDN + '/hands/hands.js');
-    if (!window.Camera) await loadScript(CDN + '/camera_utils/camera_utils.js');
+let gStream = null, gRaf = 0, gMode = '', gVideo = null;
 
-    handsObj = new window.Hands({
-      locateFile: f => `${CDN}/hands/${f}`
-    });
-    handsObj.setOptions({
-      maxNumHands: 1, modelComplexity: 0,
-      minDetectionConfidence: 0.6, minTrackingConfidence: 0.6
-    });
-    handsObj.onResults(onHandResults);
+/** 依次尝试多个 CDN（国内 jsdelivr 常失败，unpkg 通常可用） */
+const MP_CDNS = [
+  'https://cdn.jsdelivr.net/npm/@mediapipe',
+  'https://unpkg.com/@mediapipe',
+  'https://fastly.jsdelivr.net/npm/@mediapipe'
+];
 
-    const video = $('#cam');
-    cam = new window.Camera(video, {
-      onFrame: async () => { await handsObj.send({ image: video }); },
-      width: 640, height: 480
-    });
-    await withTimeout(cam.start(), 12000, '摄像头启动超时（可能未授权）');
-    handsActive = true;
-    $('#cam').classList.add('on');
-    $('#tbGesture').classList.add('off');
-    setHint('✋ 手掌已就绪 · 移动旋转，握拳聚心');
-    toast('手势已开启：移动手掌旋转，握拳聚心');
-  } catch (err) {
-    console.warn(err);
-    $('#cam').classList.remove('on');
-    const m = String((err && err.message) || '');
-    if (m.includes('timeout')) toast('连不上手势服务（需联网），已保留鼠标交互');
-    else if (/摄像头|Permission|NotAllowed|NotFound/i.test(m)) toast('没拿到摄像头权限，已保留鼠标交互');
-    else toast('手势启动失败，已保留鼠标交互');
-    setHint('点这里重试手势 · 鼠标同样可旋转');
-  } finally {
-    gestureLoading = false;
+async function loadHandsModel() {
+  for (const base of MP_CDNS) {
+    try {
+      if (!window.Hands) await loadScript(base + '/hands/hands.js', 7000);
+      if (!window.Hands) continue;
+      const h = new window.Hands({ locateFile: f => base + '/hands/' + f });
+      h.setOptions({
+        maxNumHands: 1, modelComplexity: 0,
+        minDetectionConfidence: 0.5, minTrackingConfidence: 0.5
+      });
+      h.onResults(onHandResults);
+      // 预热一帧：模型文件（.tflite）下载失败会在这里抛错，好及时降级
+      await withTimeout(h.send({ image: gVideo }), 9000, 'model timeout');
+      return h;
+    } catch (e) {
+      console.warn('[hands]', base, e && e.message);
+    }
   }
+  return null;
 }
 
-$('#hintChip').onclick = () => enableGesture();
+/** 简化手势：纯像素帧差求运动重心，只用来旋转（不需要联网） */
+let pxCv = null, pxPrev = null;
+function pxTick() {
+  if (!gVideo || gVideo.readyState < 2) return;
+  if (!pxCv) { pxCv = document.createElement('canvas'); pxCv.width = 64; pxCv.height = 48; }
+  const c = pxCv.getContext('2d', { willReadFrequently: true });
+  c.drawImage(gVideo, 0, 0, 64, 48);
+  const d = c.getImageData(0, 0, 64, 48).data;
+  const cur = new Uint8Array(64 * 48);
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) cur[p] = (d[i] * 3 + d[i + 1] * 4 + d[i + 2]) >> 3;
+  if (pxPrev) {
+    let sx = 0, sy = 0, n = 0;
+    for (let p = 0; p < cur.length; p++) {
+      if (Math.abs(cur[p] - pxPrev[p]) > 16) { sx += p % 64; sy += (p / 64) | 0; n++; }
+    }
+    if (n > 40) {
+      const nx = 1 - (sx / n) / 64, ny = (sy / n) / 48;
+      HAND.x = HAND.x * 0.65 + nx * 0.35;
+      HAND.y = HAND.y * 0.65 + ny * 0.35;
+      HAND.present = true;
+      if (state.stage === 'stars') {
+        state.rot.tx = (0.5 - HAND.x) * 2.4;
+        state.rot.ty = (HAND.y - 0.5) * 1.3;
+      }
+    }
+  }
+  pxPrev = cur;
+}
+
+function startGestureLoop() {
+  let last = 0;
+  const step = t => {
+    if (!handsActive) return;
+    gRaf = requestAnimationFrame(step);
+    if (t - last < 66) return;      // 手机上 ~15fps 足够，省电也省 CPU
+    last = t;
+    if (document.hidden || !gVideo || gVideo.readyState < 2) return;
+    if (gMode === 'model' && handsObj) {
+      handsObj.send({ image: gVideo }).catch(() => { });
+    } else if (gMode === 'pixel') {
+      pxTick();
+    }
+  };
+  cancelAnimationFrame(gRaf);
+  gRaf = requestAnimationFrame(step);
+}
+
+async function enableGesture() {
+  if (handsActive) return;
+  if (gestureLoading) { toast('正在启动，请稍候…'); return; }
+  gestureLoading = true;
+  setHint('正在请求摄像头…');
+
+  // 关键：必须在点击的同一个任务里调用 getUserMedia，
+  // iOS Safari 一旦先 await 网络请求，用户手势就失效了（这就是要点好几次的原因）。
+  gVideo = $('#cam');
+  try {
+    gStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+      audio: false
+    });
+  } catch (e) {
+    gestureLoading = false;
+    const n = String((e && e.name) || '');
+    setHint('摄像头没拿到权限 · 点这里重试');
+    toast(n === 'NotAllowedError'
+      ? '摄像头权限被拒：点地址栏左侧图标重新允许'
+      : '摄像头启动失败：' + (n || e.message));
+    return;
+  }
+
+  gVideo.srcObject = gStream;
+  gVideo.muted = true;
+  gVideo.setAttribute('playsinline', '');
+  gVideo.setAttribute('webkit-playsinline', '');
+  try { await gVideo.play(); } catch (e) { }
+  handsActive = true;
+  gestureLoading = false;
+  gVideo.classList.add('on');
+  $('#tbGesture').classList.add('off');
+  setHint('正在加载识别模型…');
+
+  handsObj = await loadHandsModel();
+  if (!handsActive) return;
+
+  if (handsObj) {
+    gMode = 'model';
+    setHint('✋ 手掌已就绪 · 移动旋转，握拳聚心');
+    toast('手势已开启');
+  } else {
+    gMode = 'pixel';
+    setHint('✋ 简化手势 · 移动手掌旋转');
+    toast('识别模型没连上，已切到简化手势：移动手掌即可旋转');
+  }
+  startGestureLoop();
+}
+
+function stopGesture() {
+  handsActive = false;
+  cancelAnimationFrame(gRaf);
+  if (handsObj && handsObj.close) { try { handsObj.close(); } catch (e) { } }
+  handsObj = null;
+  if (gStream) { gStream.getTracks().forEach(t => t.stop()); gStream = null; }
+  const v = $('#cam');
+  v.classList.remove('on');
+  v.srcObject = null;
+  pxPrev = null;
+  HAND.present = false;
+  $('#tbGesture').classList.remove('off');
+  setHint('✋ 点这里开启手势 · 鼠标/手指同样可旋转');
+  toast('手势已关闭，摄像头已释放');
+}
+
+$('#hintChip').onclick = () => { handsActive ? stopGesture() : enableGesture(); };
 
 function onHandResults(r) {
   const lms = r.multiHandLandmarks;
@@ -2534,7 +2650,7 @@ function exportPng() {
 }
 
 /* ---------------- 事件绑定 ---------------- */
-$('#tbGesture').onclick = enableGesture;
+$('#tbGesture').onclick = () => { handsActive ? stopGesture() : enableGesture(); };
 $('#tbReplay').onclick = replay;
 $('#tbPause').onclick = () => {
   state.paused = !state.paused;
