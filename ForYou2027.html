@@ -1651,7 +1651,12 @@ function updateDraw(dt) {
 const fieldC = $('#wordField');
 let fieldWords = [];
 
-function startStars() { layoutField(); spinSpeed = 1.15; }
+function startStars() {
+  layoutField();
+  spinSpeed = 1.15;
+  // 进到星海就开始后台预热手势模型，等用户点“手势”时基本已经就绪
+  if (!mpPromise) setTimeout(() => prefetchHands(), 1200);
+}
 
 function layoutField() {
   if (!fieldC) return;
@@ -2197,10 +2202,22 @@ function triggerAction() {
     showGrab();
   }
 }
+let grabQueue = [];
+function nextBlessing() {
+  // 洗牌队列：一轮走完再重洗，保证不会来回重复同两条
+  if (!grabQueue.length) {
+    grabQueue = BLESSINGS.filter(b => b.length <= 7).slice();
+    for (let i = grabQueue.length - 1; i > 0; i--) {
+      const j = (Math.random() * (i + 1)) | 0;
+      [grabQueue[i], grabQueue[j]] = [grabQueue[j], grabQueue[i]];
+    }
+  }
+  return grabQueue.pop();
+}
 function showGrab() {
-  $('#grabText').textContent = ['所求皆如愿', '万事皆胜意', '岁岁常欢愉', '前程似锦'][(Math.random() * 4) | 0];
+  $('#grabText').textContent = nextBlessing();
   $('#grab').classList.add('on');
-  setHint('✊ 抓住了 · 再握拳收起');
+  setHint('✊ 抓住了 · 张开手掌收回爱心');
 }
 function hideGrab() {
   $('#grab').classList.remove('on');
@@ -2210,7 +2227,7 @@ function setHint(s) { $('#hintText').textContent = s; }
 
 /* ---------------- MediaPipe Hands 手势 ---------------- */
 let handsActive = false, cam = null, handsObj = null;
-const HAND = { x: 0.5, y: 0.5, fist: false, present: false, holdStart: 0, lastAct: 0 };
+const HAND = { x: 0.5, y: 0.5, fist: false, present: false, holdStart: 0, lastAct: 0, openStart: 0 };
 
 function loadScript(src, ms = 8000) {
   return new Promise((res, rej) => {
@@ -2242,25 +2259,36 @@ const MP_CDNS = [
   'https://fastly.jsdelivr.net/npm/@mediapipe'
 ];
 
-async function loadHandsModel() {
-  for (const base of MP_CDNS) {
-    try {
-      if (!window.Hands) await loadScript(base + '/hands/hands.js', 7000);
-      if (!window.Hands) continue;
-      const h = new window.Hands({ locateFile: f => base + '/hands/' + f });
-      h.setOptions({
-        maxNumHands: 1, modelComplexity: 0,
-        minDetectionConfidence: 0.5, minTrackingConfidence: 0.5
-      });
-      h.onResults(onHandResults);
-      // 预热一帧：模型文件（.tflite）下载失败会在这里抛错，好及时降级
-      await withTimeout(h.send({ image: gVideo }), 9000, 'model timeout');
-      return h;
-    } catch (e) {
-      console.warn('[hands]', base, e && e.message);
+/** 依次尝试多个 CDN（国内 jsdelivr 常失败，unpkg 通常可用）
+ *  预热一次：模型文件（.tflite）真的能下载才算成功，否则换下一个源 */
+let mpPromise = null;
+function prefetchHands() {
+  if (mpPromise) return mpPromise;
+  mpPromise = (async () => {
+    for (const base of MP_CDNS) {
+      try {
+        if (!window.Hands) await loadScript(base + '/hands/hands.js', 8000);
+        if (!window.Hands) continue;
+        const h = new window.Hands({ locateFile: f => base + '/hands/' + f });
+        h.setOptions({
+          maxNumHands: 1, modelComplexity: 0,
+          minDetectionConfidence: 0.5, minTrackingConfidence: 0.5
+        });
+        h.onResults(r => { if (handsActive) onHandResults(r); });
+        const c = document.createElement('canvas');
+        c.width = 320; c.height = 240;
+        const cx = c.getContext('2d');
+        cx.fillStyle = '#111'; cx.fillRect(0, 0, 320, 240);
+        await withTimeout(h.send({ image: c }), 9000, 'model timeout');
+        console.log('[hands] ready:', base);
+        return h;
+      } catch (e) {
+        console.warn('[hands]', base, e && e.message);
+      }
     }
-  }
-  return null;
+    return null;
+  })();
+  return mpPromise;
 }
 
 /** 简化手势：纯像素帧差求运动重心，只用来旋转（不需要联网） */
@@ -2343,21 +2371,24 @@ async function enableGesture() {
   gestureLoading = false;
   gVideo.classList.add('on');
   $('#tbGesture').classList.add('off');
-  setHint('正在加载识别模型…');
 
-  handsObj = await loadHandsModel();
+  // 先用简化手势立刻可用（不等模型），模型就绪后再无感升级
+  gMode = 'pixel';
+  pxPrev = null;
+  startGestureLoop();
+  setHint('✋ 手势已可用 · 正在加载精识别…');
+
+  const h = await (mpPromise || prefetchHands());
   if (!handsActive) return;
-
-  if (handsObj) {
+  if (h) {
+    handsObj = h;
     gMode = 'model';
     setHint('✋ 手掌已就绪 · 移动旋转，握拳聚心');
     toast('手势已开启');
   } else {
-    gMode = 'pixel';
-    setHint('✋ 简化手势 · 移动手掌旋转');
-    toast('识别模型没连上，已切到简化手势：移动手掌即可旋转');
+    setHint('✋ 简化手势 · 移动手掌旋转，点屏幕聚心');
+    toast('精识别没连上，已用简化手势：移动手掌即可旋转');
   }
-  startGestureLoop();
 }
 
 function stopGesture() {
@@ -2420,6 +2451,20 @@ function onHandResults(r) {
       const c = $('#' + sceneId('stars'));
       if (c) c.classList.add('pulse');
     }
+  }
+
+  // 张开手掌（五指伸直）保持 0.6s：收起卡片，回到爱心
+  const isOpen = extended >= 4;
+  if (isOpen && $('#grab').classList.contains('on')) {
+    if (!HAND.openStart) HAND.openStart = performance.now();
+    if (performance.now() - HAND.openStart > 600) {
+      HAND.openStart = 0;
+      HAND.lastAct = performance.now();
+      hideGrab();
+      setHint('🤲 已收回到爱心 · 再握拳可再抓一次');
+    }
+  } else {
+    HAND.openStart = 0;
   }
 }
 
